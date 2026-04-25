@@ -4,6 +4,13 @@ import {
   isValidFilePath,
   validateSkillFrontmatter,
   SKILL_NAME_PATTERN,
+  SCHEMA_URI_V020,
+  type DistributionType,
+  type SchemaVersion,
+  type SkillIndexEntryV020,
+  type IndexV020,
+  type Skill,
+  type SkillsHandlerConfig,
 } from "../src/types";
 
 describe("isValidSkillName", () => {
@@ -133,6 +140,65 @@ describe("validateSkillFrontmatter", () => {
     expect(validateSkillFrontmatter(null)).toBe(false);
     expect(validateSkillFrontmatter(undefined)).toBe(false);
     expect(validateSkillFrontmatter("string")).toBe(false);
+  });
+});
+
+describe("v0.2.0 types", () => {
+  it("SCHEMA_URI_V020 points at the agentskills.io 0.2.0 schema", () => {
+    expect(SCHEMA_URI_V020).toBe(
+      "https://schemas.agentskills.io/discovery/0.2.0/schema.json"
+    );
+  });
+
+  it("SkillIndexEntryV020 accepts skill-md and archive types", () => {
+    const skillMd: SkillIndexEntryV020 = {
+      name: "git-workflow",
+      type: "skill-md",
+      description: "desc",
+      url: "/.well-known/agent-skills/git-workflow/SKILL.md",
+      digest: `sha256:${"a".repeat(64)}`,
+    };
+    const archive: SkillIndexEntryV020 = {
+      name: "git-workflow",
+      type: "archive",
+      description: "desc",
+      url: "/.well-known/agent-skills/git-workflow.tar.gz",
+      digest: `sha256:${"a".repeat(64)}`,
+    };
+    expect(skillMd.type).toBe("skill-md");
+    expect(archive.type).toBe("archive");
+  });
+
+  it("IndexV020 requires the $schema field", () => {
+    const idx: IndexV020 = {
+      $schema: SCHEMA_URI_V020,
+      skills: [],
+    };
+    expect(idx.$schema).toBe(SCHEMA_URI_V020);
+  });
+
+  it("Skill accepts optional distributionType override", () => {
+    const skill: Skill = {
+      name: "git-workflow",
+      description: "desc",
+      body: "# Git",
+      files: ["SKILL.md"],
+      distributionType: "archive",
+    };
+    expect(skill.distributionType).toBe("archive");
+  });
+
+  it("SkillsHandlerConfig accepts schemaVersion", () => {
+    const versions: SchemaVersion[] = ["v0.2.0", "v0.1.0", "both"];
+    for (const v of versions) {
+      const cfg: SkillsHandlerConfig = { schemaVersion: v };
+      expect(cfg.schemaVersion).toBe(v);
+    }
+  });
+
+  it("DistributionType is the expected literal union", () => {
+    const types: DistributionType[] = ["skill-md", "archive"];
+    expect(types).toEqual(["skill-md", "archive"]);
   });
 });
 

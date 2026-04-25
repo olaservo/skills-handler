@@ -43,6 +43,12 @@ export type {
   SkillFrontmatter,
   SkillIndex,
   SkillIndexEntry,
+  SkillIndexEntryV010,
+  IndexV010,
+  SkillIndexEntryV020,
+  IndexV020,
+  DistributionType,
+  SchemaVersion,
   SkillProvider,
   SkillsHandler,
   SkillsHandlerConfig,
@@ -52,6 +58,7 @@ export type {
   IndexRequestedEvent,
   SkillRequestedEvent,
   FileRequestedEvent,
+  ArchiveRequestedEvent,
   NotFoundEvent,
   ErrorEvent,
 } from "./types.js";
@@ -63,4 +70,5 @@ export {
   validateSkillFrontmatter,
   SKILL_NAME_PATTERN,
   MAX_DESCRIPTION_LENGTH,
+  SCHEMA_URI_V020,
 } from "./types.js";
