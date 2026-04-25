@@ -177,16 +177,19 @@ describe("createSkillsHandler", () => {
 });
 
 describe("createSkillsHandler with config", () => {
-  it("respects custom basePath", async () => {
+  it("respects custom basePath (v0.1.0 emission)", async () => {
     const provider = createStaticProvider(testSkills);
     const handler = createSkillsHandler(provider, {
       basePath: "/api/skills",
+      schemaVersion: "v0.1.0",
     });
 
     const request = new Request("http://localhost/api/skills/index.json");
     const response = await handler(request);
 
     expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.skills).toHaveLength(2);
   });
 
   it("respects custom cacheControl", async () => {
@@ -234,6 +237,82 @@ describe("createSkillsHandler with config", () => {
     expect(events).toHaveLength(2);
     expect((events[0] as { type: string }).type).toBe("INDEX_REQUESTED");
     expect((events[1] as { type: string }).type).toBe("SKILL_REQUESTED");
+  });
+});
+
+describe("schemaVersion routing", () => {
+  const provider = createStaticProvider(testSkills, additionalFiles);
+
+  describe("default 'both' mode", () => {
+    const handler = createSkillsHandler(provider);
+
+    it("serves v0.1.0 index at /.well-known/skills/index.json", async () => {
+      const response = await handler(
+        new Request("http://localhost/.well-known/skills/index.json")
+      );
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      // v0.1.0 entries have files[], no $schema/type/url/digest.
+      expect(body.$schema).toBeUndefined();
+      expect(body.skills[0].files).toEqual(["SKILL.md"]);
+    });
+
+    it("serves SKILL.md at the new /.well-known/agent-skills/ path", async () => {
+      const response = await handler(
+        new Request(
+          "http://localhost/.well-known/agent-skills/git-workflow/SKILL.md"
+        )
+      );
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Content-Type")).toBe(
+        "text/markdown; charset=utf-8"
+      );
+      expect(await response.text()).toContain("# Git Workflow");
+    });
+
+    it("emits INDEX_REQUESTED with schemaVersion='v0.1.0' on legacy path", async () => {
+      const events: unknown[] = [];
+      const h = createSkillsHandler(provider, { onEvent: (e) => events.push(e) });
+      await h(
+        new Request("http://localhost/.well-known/skills/index.json")
+      );
+      const evt = events[0] as { type: string; schemaVersion: string };
+      expect(evt.type).toBe("INDEX_REQUESTED");
+      expect(evt.schemaVersion).toBe("v0.1.0");
+    });
+  });
+
+  describe("'v0.1.0' only mode", () => {
+    const handler = createSkillsHandler(provider, { schemaVersion: "v0.1.0" });
+
+    it("serves v0.1.0 at /.well-known/skills/", async () => {
+      const response = await handler(
+        new Request("http://localhost/.well-known/skills/index.json")
+      );
+      expect(response.status).toBe(200);
+      const body = await response.json();
+      expect(body.skills).toHaveLength(2);
+    });
+
+    it("404s for /.well-known/agent-skills/ (no v0.2.0 base)", async () => {
+      const response = await handler(
+        new Request("http://localhost/.well-known/agent-skills/index.json")
+      );
+      // Falls through the matcher to the primary base (v0.1.0); the path
+      // /.well-known/agent-skills/index.json doesn't match any v0.1.0 route.
+      expect(response.status).toBe(404);
+    });
+  });
+
+  describe("'v0.2.0' only mode", () => {
+    const handler = createSkillsHandler(provider, { schemaVersion: "v0.2.0" });
+
+    it("404s for /.well-known/skills/index.json (no legacy alias)", async () => {
+      const response = await handler(
+        new Request("http://localhost/.well-known/skills/index.json")
+      );
+      expect(response.status).toBe(404);
+    });
   });
 });
 

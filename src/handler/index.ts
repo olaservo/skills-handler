@@ -8,11 +8,13 @@ import type {
 import { isValidSkillName, isValidFilePath } from "../types.js";
 
 const DEFAULT_CACHE_CONTROL = "public, max-age=3600";
+const DEFAULT_V020_BASE = "/.well-known/agent-skills";
+const DEFAULT_V010_BASE = "/.well-known/skills";
 
 /**
  * Creates a skills handler that serves Agent Skills via well-known URIs.
  *
- * @example Next.js App Router: `app/.well-known/skills/[[...path]]/route.ts`
+ * @example Next.js App Router: `app/.well-known/agent-skills/[[...path]]/route.ts`
  * ```typescript
  * import { createSkillsHandler, createStaticProvider } from "skills-handler";
  *
@@ -30,25 +32,52 @@ const DEFAULT_CACHE_CONTROL = "public, max-age=3600";
  * export { handler as GET };
  * ```
  *
- * This serves:
- * - `GET /.well-known/skills/index.json` - Skills discovery index
- * - `GET /.well-known/skills/{name}/SKILL.md` - Skill instructions
- * - `GET /.well-known/skills/{name}/{file}` - Supporting resources
+ * Default behavior (`schemaVersion: "both"`):
+ * - `GET /.well-known/agent-skills/index.json` — RFC v0.2.0 discovery index
+ * - `GET /.well-known/agent-skills/{name}/SKILL.md` — Skill instructions
+ * - `GET /.well-known/agent-skills/{name}.tar.gz` — Multi-file skill archive
+ * - `GET /.well-known/skills/index.json` — Legacy v0.1.0 index (for older clients)
+ * - `GET /.well-known/skills/{name}/SKILL.md` — Skill instructions (legacy path)
  */
 export function createSkillsHandler(
   provider: SkillProvider,
   config: SkillsHandlerConfig = {}
 ): SkillsHandler {
   const {
-    basePath = "/.well-known/skills",
+    basePath,
+    schemaVersion = "both",
     verboseLogs = false,
     cacheControl = DEFAULT_CACHE_CONTROL,
     cors = "*",
     onEvent,
   } = config;
 
-  // Normalize base path (remove trailing slash)
-  const normalizedBasePath = basePath.replace(/\/$/, "");
+  // Resolve the active base path(s) given schemaVersion and any user override.
+  //
+  // Rules:
+  // - If `basePath` is explicit, that is the *only* base. Schema is determined
+  //   by `schemaVersion`: 'v0.1.0' → legacy emission at the explicit path;
+  //   'v0.2.0' or 'both' → v0.2.0 emission at the explicit path (no legacy alias
+  //   when basePath is custom).
+  // - If `basePath` is unset:
+  //     'v0.2.0' → v0.2.0 served at /.well-known/agent-skills/
+  //     'v0.1.0' → v0.1.0 served at /.well-known/skills/
+  //     'both'   → v0.2.0 at /.well-known/agent-skills/ AND
+  //                v0.1.0 at /.well-known/skills/ (the legacy alias)
+  const explicitBase = basePath !== undefined;
+  const v020Base: string | null = (() => {
+    if (schemaVersion === "v0.1.0") return null;
+    return (explicitBase ? basePath! : DEFAULT_V020_BASE).replace(/\/$/, "");
+  })();
+  const v010Base: string | null = (() => {
+    if (schemaVersion === "v0.2.0") return null;
+    if (schemaVersion === "v0.1.0") {
+      return (explicitBase ? basePath! : DEFAULT_V010_BASE).replace(/\/$/, "");
+    }
+    // schemaVersion === "both"
+    if (explicitBase) return null; // custom basePath gets v0.2.0 only
+    return DEFAULT_V010_BASE;
+  })();
 
   const log = verboseLogs
     ? (...args: unknown[]) => console.log("[skills-handler]", ...args)
@@ -91,9 +120,9 @@ export function createSkillsHandler(
   }
 
   /**
-   * Serves the skills index.
+   * Serves the v0.1.0 (legacy) skills index.
    */
-  async function serveIndex(requestPath: string): Promise<Response> {
+  async function serveIndexV010(requestPath: string): Promise<Response> {
     try {
       const skills = await provider.getSkills();
 
@@ -105,12 +134,13 @@ export function createSkillsHandler(
         })),
       };
 
-      log(`Serving index with ${skills.length} skills`);
+      log(`Serving v0.1.0 index with ${skills.length} skills`);
 
       emitEvent({
         type: "INDEX_REQUESTED",
         path: requestPath,
         skillCount: skills.length,
+        schemaVersion: "v0.1.0",
       });
 
       return new Response(JSON.stringify(index, null, 2), {
@@ -118,7 +148,7 @@ export function createSkillsHandler(
         headers: createHeaders("application/json"),
       });
     } catch (error) {
-      log("Error serving index:", error);
+      log("Error serving v0.1.0 index:", error);
       emitEvent({
         type: "ERROR",
         path: requestPath,
@@ -129,6 +159,28 @@ export function createSkillsHandler(
         { status: 500, headers: createHeaders("application/json") }
       );
     }
+  }
+
+  /**
+   * Serves the v0.2.0 RFC discovery index.
+   *
+   * TODO(commit 6): wire $schema, per-entry type/url/digest, and archive
+   * artifacts. For now this returns 501 so callers see an explicit
+   * "not implemented yet" rather than silently degrading to v0.1.0.
+   */
+  async function serveIndexV020(requestPath: string): Promise<Response> {
+    log("v0.2.0 index requested but not yet implemented");
+    emitEvent({
+      type: "ERROR",
+      path: requestPath,
+      error: new Error("v0.2.0 index emission not yet implemented"),
+    });
+    return new Response(
+      JSON.stringify({
+        error: "v0.2.0 index not yet implemented in this build",
+      }),
+      { status: 501, headers: createHeaders("application/json") }
+    );
   }
 
   /**
@@ -250,63 +302,27 @@ export function createSkillsHandler(
   }
 
   /**
-   * Main handler function.
+   * Routes a request whose base has been identified to its serve function.
    */
-  return async function handler(request: Request): Promise<Response> {
-    const url = new URL(request.url);
-    const fullPath = url.pathname;
-    const method = request.method.toUpperCase();
-
-    log(`${method} ${fullPath}`);
-
-    // Handle OPTIONS for CORS
-    if (method === "OPTIONS") {
-      return handleOptions();
-    }
-
-    // Only allow GET and HEAD
-    if (method !== "GET" && method !== "HEAD") {
-      return new Response(
-        JSON.stringify({ error: "Method not allowed" }),
-        { status: 405, headers: createHeaders("application/json") }
-      );
-    }
-
-    // Extract the path relative to the base path
-    // The URL might be:
-    //   /.well-known/skills/index.json
-    //   /.well-known/skills/git-workflow/SKILL.md
-    // We need to extract what comes after the base path
-    
-    let relativePath: string;
-    if (fullPath.startsWith(normalizedBasePath)) {
-      relativePath = fullPath.slice(normalizedBasePath.length);
-    } else {
-      // If basePath doesn't match, assume the entire path is relative
-      // This handles cases where Next.js routing already stripped the prefix
-      relativePath = fullPath;
-    }
-
-    // Ensure relativePath starts with /
-    if (!relativePath.startsWith("/")) {
-      relativePath = "/" + relativePath;
-    }
-
-    // Normalize: remove trailing slash except for root
-    if (relativePath.length > 1 && relativePath.endsWith("/")) {
-      relativePath = relativePath.slice(0, -1);
-    }
-
-    log(`Routing relative path: ${relativePath}`);
+  async function dispatch(
+    request: Request,
+    activeBase: string,
+    activeSchema: "v0.2.0" | "v0.1.0",
+    relativePath: string,
+    fullPath: string
+  ): Promise<Response> {
+    log(`Routing relative path: ${relativePath} (schema=${activeSchema})`);
 
     // Route: / or empty (root - redirect to index.json)
     if (relativePath === "/" || relativePath === "") {
-      return createRedirect(request, `${normalizedBasePath}/index.json`);
+      return createRedirect(request, `${activeBase}/index.json`);
     }
 
     // Route: /index.json
     if (relativePath === "/index.json") {
-      return serveIndex(fullPath);
+      return activeSchema === "v0.2.0"
+        ? serveIndexV020(fullPath)
+        : serveIndexV010(fullPath);
     }
 
     // Route: /{skill-name}/SKILL.md
@@ -352,10 +368,7 @@ export function createSkillsHandler(
     if (skillDirMatch) {
       const skillName = skillDirMatch[1];
       if (skillName && isValidSkillName(skillName)) {
-        return createRedirect(
-          request,
-          `${normalizedBasePath}/${skillName}/SKILL.md`
-        );
+        return createRedirect(request, `${activeBase}/${skillName}/SKILL.md`);
       }
     }
 
@@ -366,6 +379,74 @@ export function createSkillsHandler(
       JSON.stringify({ error: "Not found" }),
       { status: 404, headers: createHeaders("application/json") }
     );
+  }
+
+  /**
+   * Main handler function.
+   */
+  return async function handler(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const fullPath = url.pathname;
+    const method = request.method.toUpperCase();
+
+    log(`${method} ${fullPath}`);
+
+    // Handle OPTIONS for CORS
+    if (method === "OPTIONS") {
+      return handleOptions();
+    }
+
+    // Only allow GET and HEAD
+    if (method !== "GET" && method !== "HEAD") {
+      return new Response(
+        JSON.stringify({ error: "Method not allowed" }),
+        { status: 405, headers: createHeaders("application/json") }
+      );
+    }
+
+    // Match against the configured bases. Try v0.2.0 first when both are
+    // active, since /.well-known/agent-skills/ is the RFC primary URI.
+    let activeBase: string;
+    let activeSchema: "v0.2.0" | "v0.1.0";
+    let relativePath: string;
+
+    if (
+      v020Base !== null &&
+      (fullPath === v020Base || fullPath.startsWith(v020Base + "/"))
+    ) {
+      activeBase = v020Base;
+      activeSchema = "v0.2.0";
+      relativePath = fullPath.slice(v020Base.length) || "/";
+    } else if (
+      v010Base !== null &&
+      (fullPath === v010Base || fullPath.startsWith(v010Base + "/"))
+    ) {
+      activeBase = v010Base;
+      activeSchema = "v0.1.0";
+      relativePath = fullPath.slice(v010Base.length) || "/";
+    } else {
+      // Path does not match any configured base. Return 404 cleanly rather
+      // than reinterpreting another /.well-known/* path under a configured
+      // base — that would produce confusing 400 "invalid skill name"
+      // responses for valid-looking URLs that simply aren't served here.
+      log(`Path not found (no base match): ${fullPath}`);
+      emitEvent({ type: "NOT_FOUND", path: fullPath });
+      return new Response(
+        JSON.stringify({ error: "Not found" }),
+        { status: 404, headers: createHeaders("application/json") }
+      );
+    }
+
+    // Normalize: remove trailing slash except for root
+    if (relativePath.length > 1 && relativePath.endsWith("/")) {
+      relativePath = relativePath.slice(0, -1);
+    }
+    // Ensure relativePath starts with /
+    if (!relativePath.startsWith("/")) {
+      relativePath = "/" + relativePath;
+    }
+
+    return dispatch(request, activeBase, activeSchema, relativePath, fullPath);
   };
 }
 
