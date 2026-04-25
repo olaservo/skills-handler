@@ -1,6 +1,6 @@
 {
   "name": "skills-handler",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "description": "A framework-agnostic handler for serving Agent Skills via well-known URIs",
   "author": "Vercel",
   "license": "MIT",

@@ -1,6 +1,6 @@
 # skills-handler
 
-A framework-agnostic handler for serving [Agent Skills](https://github.com/cloudflare/agent-skills-discovery-rfc) via well-known URIs. Implements the [Agent Skills Discovery specification](https://github.com/cloudflare/agent-skills-discovery-rfc).
+A framework-agnostic handler for serving [Agent Skills](https://github.com/cloudflare/agent-skills-discovery-rfc) via well-known URIs. Implements the [Agent Skills Discovery specification](https://github.com/cloudflare/agent-skills-discovery-rfc) — emits **RFC v0.2.0** (with `$schema`, per-entry `type` / `url` / `digest`, and on-the-fly `.tar.gz` archives) by default, while keeping the v0.1.0 path live for legacy clients.
 
 **Repository:** [github.com/vercel-labs/skills-handler](https://github.com/vercel-labs/skills-handler)
 
@@ -18,7 +18,7 @@ npm install skills-handler gray-matter
 
 ## Quick Start (Next.js)
 
-Create a catch-all route at `app/.well-known/skills/[[...path]]/route.ts`:
+Create a catch-all route at `app/.well-known/agent-skills/[[...path]]/route.ts`:
 
 ```typescript
 import { createSkillsHandler, createStaticProvider } from "skills-handler";
@@ -45,15 +45,17 @@ export { handler as GET, handler as OPTIONS };
 
 Your skills are now available at:
 
-- `GET /.well-known/skills/index.json` - Discovery index
-- `GET /.well-known/skills/git-workflow/SKILL.md` - Skill instructions
+- `GET /.well-known/agent-skills/index.json` — RFC v0.2.0 discovery index
+- `GET /.well-known/agent-skills/git-workflow/SKILL.md` — Skill instructions
+- `GET /.well-known/agent-skills/{name}.tar.gz` — Multi-file skill archive (auto-generated)
+- `GET /.well-known/skills/index.json` — v0.1.0 legacy index (served by default for back-compat)
 
 ## File-Based Skills
 
 Load skills from the filesystem instead of defining them in code:
 
 ```typescript
-// app/.well-known/skills/[[...path]]/route.ts
+// app/.well-known/agent-skills/[[...path]]/route.ts
 import { createSkillsHandler, createFileProvider } from "skills-handler";
 import path from "path";
 
@@ -67,7 +69,7 @@ Directory structure:
 
 ```
 project/
-├── app/.well-known/skills/[[...path]]/route.ts
+├── app/.well-known/agent-skills/[[...path]]/route.ts
 └── skills/
     ├── git-workflow/
     │   └── SKILL.md
@@ -100,11 +102,12 @@ Creates the request handler.
 
 ```typescript
 const handler = createSkillsHandler(provider, {
-  basePath: "/.well-known/skills", // URL base path (default)
-  verboseLogs: false,              // Enable debug logging
-  cacheControl: "public, max-age=3600", // Cache header
-  cors: "*",                       // CORS origin (* | string[] | false)
-  onEvent: (event) => {},          // Analytics callback
+  basePath: "/.well-known/agent-skills", // v0.2.0 URL base path (default)
+  schemaVersion: "both",                 // 'both' | 'v0.2.0' | 'v0.1.0'  (default 'both')
+  verboseLogs: false,                    // Enable debug logging
+  cacheControl: "public, max-age=3600",  // Cache header
+  cors: "*",                             // CORS origin (* | string[] | false)
+  onEvent: (event) => {},                // Analytics callback
 });
 ```
 
@@ -162,15 +165,47 @@ Validate skills:
 npx skills-handler validate ./skills
 ```
 
+## Schema versions
+
+The handler emits two schema versions of the discovery index, selected by the `schemaVersion` config option:
+
+| `schemaVersion` | `/.well-known/agent-skills/` (v0.2.0) | `/.well-known/skills/` (v0.1.0) |
+|---|---|---|
+| `"both"` (default) | ✅ | ✅ |
+| `"v0.2.0"` | ✅ | 404 |
+| `"v0.1.0"` | 404 | ✅ |
+
+The default `"both"` mode is the safe choice for public deployments: new RFC-compliant clients see the v0.2.0 index at the canonical path, while older CLI consumers (anything written against v0.1.0) keep working at the legacy path.
+
+If you set a custom `basePath`, only that single path is honored — there is no implicit legacy alias. Use `schemaVersion: "v0.1.0"` if you need legacy emission at a custom path.
+
+### v0.2.0 differences
+
+| | v0.1.0 | v0.2.0 |
+|---|---|---|
+| Top-level | `{ skills }` | `{ $schema, skills }` |
+| Per-entry fields | `name`, `description`, `files[]` | `name`, `type`, `description`, `url`, `digest` |
+| Distribution | Caller fetches every file individually | `type: "skill-md"` (single file) or `"archive"` (.tar.gz) |
+| Integrity | None | `digest: "sha256:..."` covers the served bytes |
+
+For multi-file skills (anything beyond `SKILL.md`), the handler auto-bundles a deterministic `.tar.gz` on demand and serves it at `/.well-known/agent-skills/{name}.tar.gz`. You can override the auto-detection per skill with `Skill.distributionType: "skill-md" | "archive"`.
+
+## Runtime requirements
+
+This package targets **Node.js ≥ 18**. The archive type uses pure-JS dependencies (`fflate` + `tar-stream`) so it is structurally Edge-compatible, but Edge-runtime support is not exercised in the test suite for v1. Stick to the Node runtime for production deployments serving the v0.2.0 archive endpoints.
+
 ## Endpoints
 
-The handler serves these endpoints relative to `basePath`:
+The handler serves these endpoints relative to `basePath` (default `/.well-known/agent-skills`):
 
 | Endpoint | Description |
 |----------|-------------|
-| `/index.json` | Skills discovery index |
-| `/{name}/SKILL.md` | Skill instructions |
-| `/{name}/{file}` | Supporting resources |
+| `/index.json` | RFC v0.2.0 discovery index (`$schema`, per-entry `type`/`url`/`digest`) |
+| `/{name}/SKILL.md` | Skill instructions (with `Digest: sha256:…` response header) |
+| `/{name}/{file}` | Supporting resources (utf-8 text only today) |
+| `/{name}.tar.gz` | Reproducible `.tar.gz` archive of a multi-file skill |
+
+Under the default `schemaVersion: "both"`, the legacy v0.1.0 endpoints are also served at `/.well-known/skills/...`.
 
 ## Skill Format
 
@@ -189,13 +224,21 @@ const handler = createSkillsHandler(provider, {
   onEvent: (event) => {
     switch (event.type) {
       case "INDEX_REQUESTED":
-        console.log(`Index served: ${event.skillCount} skills`);
+        // event.schemaVersion is "v0.2.0" or "v0.1.0"
+        console.log(
+          `Index served (${event.schemaVersion}): ${event.skillCount} skills`
+        );
         break;
       case "SKILL_REQUESTED":
         console.log(`Skill loaded: ${event.skillName}`);
         break;
       case "FILE_REQUESTED":
         console.log(`File served: ${event.skillName}/${event.filePath}`);
+        break;
+      case "ARCHIVE_REQUESTED":
+        console.log(
+          `Archive served: ${event.skillName} (${event.fileCount} files, ${event.byteLength} bytes)`
+        );
         break;
       case "NOT_FOUND":
         console.log(`404: ${event.path}`);

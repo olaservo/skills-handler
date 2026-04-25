@@ -1,11 +1,15 @@
-// app/.well-known/skills/[[...path]]/route.ts
+// app/.well-known/agent-skills/[[...path]]/route.ts
 //
 // This example uses a file-based provider to load skills from the filesystem.
-// Place this file at: app/.well-known/skills/[[...path]]/route.ts
+// Place this file at: app/.well-known/agent-skills/[[...path]]/route.ts
+//
+// Under the default schemaVersion ("both"), skills are also reachable at
+// /.well-known/skills/ for legacy CLI clients that haven't picked up
+// RFC v0.2.0 yet.
 //
 // Directory structure:
 // project/
-// ├── app/.well-known/skills/[[...path]]/route.ts  (this file)
+// ├── app/.well-known/agent-skills/[[...path]]/route.ts  (this file)
 // └── skills/
 //     ├── git-workflow/
 //     │   └── SKILL.md
