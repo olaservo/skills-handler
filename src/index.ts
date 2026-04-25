@@ -37,6 +37,9 @@ export {
   createCompositeProvider,
 } from "./lib/providers.js";
 
+// Hashing
+export { computeSha256 } from "./lib/digest.js";
+
 // Types
 export type {
   Skill,
