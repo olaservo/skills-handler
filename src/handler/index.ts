@@ -4,8 +4,17 @@ import type {
   SkillsHandlerConfig,
   SkillsHandler,
   SkillIndex,
+  IndexV020,
+  SkillIndexEntryV020,
+  DistributionType,
 } from "../types.js";
-import { isValidSkillName, isValidFilePath } from "../types.js";
+import {
+  isValidSkillName,
+  isValidFilePath,
+  SCHEMA_URI_V020,
+} from "../types.js";
+import { computeSha256 } from "../lib/digest.js";
+import { buildSkillArchive } from "../lib/archive.js";
 
 const DEFAULT_CACHE_CONTROL = "public, max-age=3600";
 const DEFAULT_V020_BASE = "/.well-known/agent-skills";
@@ -164,23 +173,173 @@ export function createSkillsHandler(
   /**
    * Serves the v0.2.0 RFC discovery index.
    *
-   * TODO(commit 6): wire $schema, per-entry type/url/digest, and archive
-   * artifacts. For now this returns 501 so callers see an explicit
-   * "not implemented yet" rather than silently degrading to v0.1.0.
+   * For each skill, computes the distribution type and the SHA-256 digest
+   * of the bytes that would be served if the consumer fetched the artifact.
+   * The digest is computed from the same code path that serves the bytes
+   * (reconstructSkillMd / buildSkillArchive), so consumers can verify
+   * integrity end-to-end.
    */
-  async function serveIndexV020(requestPath: string): Promise<Response> {
-    log("v0.2.0 index requested but not yet implemented");
-    emitEvent({
-      type: "ERROR",
-      path: requestPath,
-      error: new Error("v0.2.0 index emission not yet implemented"),
+  async function serveIndexV020(
+    requestPath: string,
+    activeBase: string
+  ): Promise<Response> {
+    try {
+      const skills = await provider.getSkills();
+
+      const entries: SkillIndexEntryV020[] = await Promise.all(
+        skills.map((skill) => buildIndexEntry(skill, activeBase))
+      );
+
+      const index: IndexV020 = {
+        $schema: SCHEMA_URI_V020,
+        skills: entries,
+      };
+
+      log(`Serving v0.2.0 index with ${skills.length} skills`);
+
+      emitEvent({
+        type: "INDEX_REQUESTED",
+        path: requestPath,
+        skillCount: skills.length,
+        schemaVersion: "v0.2.0",
+      });
+
+      return new Response(JSON.stringify(index, null, 2), {
+        status: 200,
+        headers: createHeaders("application/json"),
+      });
+    } catch (error) {
+      log("Error serving v0.2.0 index:", error);
+      emitEvent({
+        type: "ERROR",
+        path: requestPath,
+        error: error instanceof Error ? error : new Error(String(error)),
+      });
+      return new Response(
+        JSON.stringify({ error: "Internal server error" }),
+        { status: 500, headers: createHeaders("application/json") }
+      );
+    }
+  }
+
+  /**
+   * Builds a single v0.2.0 index entry for a skill, computing the digest
+   * over the actual bytes that would be served.
+   */
+  async function buildIndexEntry(
+    skill: Skill,
+    activeBase: string
+  ): Promise<SkillIndexEntryV020> {
+    const type = pickDistributionType(skill);
+    if (type === "skill-md") {
+      const bytes = new TextEncoder().encode(reconstructSkillMd(skill));
+      return {
+        name: skill.name,
+        type,
+        description: skill.description,
+        url: `${activeBase}/${skill.name}/SKILL.md`,
+        digest: computeSha256(bytes),
+      };
+    }
+    // archive
+    const archive = await buildArchiveForSkill(skill);
+    return {
+      name: skill.name,
+      type,
+      description: skill.description,
+      url: `${activeBase}/${skill.name}.tar.gz`,
+      digest: computeSha256(archive),
+    };
+  }
+
+  /**
+   * Builds the .tar.gz bytes for a skill by reading every file via the
+   * provider. SKILL.md is reconstructed from frontmatter+body to keep the
+   * served archive consistent with the served SKILL.md endpoint.
+   */
+  async function buildArchiveForSkill(skill: Skill): Promise<Uint8Array> {
+    const skillMdBytes = new TextEncoder().encode(reconstructSkillMd(skill));
+    return buildSkillArchive({
+      files: skill.files,
+      skillMdBytes,
+      loadFile: async (relPath: string) => {
+        const content = await provider.getSkillFile(skill.name, relPath);
+        if (content === null) return null;
+        // Provider files are surfaced as strings (utf-8). Binary skill
+        // assets are not currently supported end-to-end across the
+        // ecosystem (cf. vercel-labs/skills #953); when that is fixed
+        // upstream, the provider interface can grow a Uint8Array variant
+        // and this conversion will become a fallback.
+        return new TextEncoder().encode(content);
+      },
     });
-    return new Response(
-      JSON.stringify({
-        error: "v0.2.0 index not yet implemented in this build",
-      }),
-      { status: 501, headers: createHeaders("application/json") }
-    );
+  }
+
+  /**
+   * Serves a skill's .tar.gz archive (v0.2.0 'archive' type).
+   */
+  async function serveSkillArchive(
+    skillName: string,
+    requestPath: string
+  ): Promise<Response> {
+    try {
+      const skills = await provider.getSkills();
+      const skill = skills.find((s) => s.name === skillName);
+
+      if (!skill) {
+        log(`Skill not found for archive: ${skillName}`);
+        emitEvent({ type: "NOT_FOUND", path: requestPath, skillName });
+        return new Response(
+          JSON.stringify({ error: "Skill not found" }),
+          { status: 404, headers: createHeaders("application/json") }
+        );
+      }
+
+      const archive = await buildArchiveForSkill(skill);
+      const digest = computeSha256(archive);
+
+      log(`Serving archive for: ${skillName} (${archive.byteLength} bytes)`);
+      emitEvent({
+        type: "ARCHIVE_REQUESTED",
+        path: requestPath,
+        skillName,
+        fileCount: skill.files.length,
+        byteLength: archive.byteLength,
+      });
+
+      const headers = createHeaders("application/gzip");
+      headers.set("Content-Length", String(archive.byteLength));
+      headers.set("Digest", digest);
+      // The cast bridges Uint8Array<ArrayBufferLike> (TS 5.7+ generic) to
+      // BodyInit (Web Response expects ArrayBuffer-backed views). Runtime
+      // is correct — a Uint8Array is always a valid Response body.
+      return new Response(archive as BodyInit, { status: 200, headers });
+    } catch (error) {
+      log(`Error serving archive for ${skillName}:`, error);
+      emitEvent({
+        type: "ERROR",
+        path: requestPath,
+        error: error instanceof Error ? error : new Error(String(error)),
+        context: { skillName },
+      });
+      return new Response(
+        JSON.stringify({ error: "Internal server error" }),
+        { status: 500, headers: createHeaders("application/json") }
+      );
+    }
+  }
+
+  /**
+   * Resolves the v0.2.0 distribution type for a skill: explicit override
+   * wins; otherwise auto-detect from the file list per RFC §Distribution
+   * Guidance ("simple skills with only SKILL.md SHOULD use type: skill-md").
+   */
+  function pickDistributionType(skill: Skill): DistributionType {
+    if (skill.distributionType) return skill.distributionType;
+    if (skill.files.length === 1 && skill.files[0] === "SKILL.md") {
+      return "skill-md";
+    }
+    return "archive";
   }
 
   /**
@@ -205,6 +364,7 @@ export function createSkillsHandler(
 
       // Reconstruct the SKILL.md file
       const content = reconstructSkillMd(skill);
+      const digest = computeSha256(content);
 
       log(`Serving SKILL.md for: ${skillName}`);
       emitEvent({
@@ -213,10 +373,9 @@ export function createSkillsHandler(
         skillName,
       });
 
-      return new Response(content, {
-        status: 200,
-        headers: createHeaders("text/markdown; charset=utf-8"),
-      });
+      const headers = createHeaders("text/markdown; charset=utf-8");
+      headers.set("Digest", digest);
+      return new Response(content, { status: 200, headers });
     } catch (error) {
       log(`Error serving SKILL.md for ${skillName}:`, error);
       emitEvent({
@@ -321,8 +480,25 @@ export function createSkillsHandler(
     // Route: /index.json
     if (relativePath === "/index.json") {
       return activeSchema === "v0.2.0"
-        ? serveIndexV020(fullPath)
+        ? serveIndexV020(fullPath, activeBase)
         : serveIndexV010(fullPath);
+    }
+
+    // Route: /{skill-name}.tar.gz (v0.2.0 archive only)
+    if (activeSchema === "v0.2.0") {
+      const archiveMatch = relativePath.match(/^\/([^/]+)\.tar\.gz$/);
+      if (archiveMatch) {
+        const skillName = archiveMatch[1];
+        if (skillName && isValidSkillName(skillName)) {
+          return serveSkillArchive(skillName, fullPath);
+        } else {
+          emitEvent({ type: "NOT_FOUND", path: fullPath, skillName });
+          return new Response(
+            JSON.stringify({ error: "Invalid skill name" }),
+            { status: 400, headers: createHeaders("application/json") }
+          );
+        }
+      }
     }
 
     // Route: /{skill-name}/SKILL.md
@@ -466,6 +642,9 @@ description: ${skill.description}
  * Gets the content type for a file based on its extension.
  */
 function getContentType(filePath: string): string {
+  // Multi-extension cases first.
+  if (filePath.toLowerCase().endsWith(".tar.gz")) return "application/gzip";
+
   const ext = filePath.split(".").pop()?.toLowerCase();
 
   const contentTypes: Record<string, string> = {
@@ -483,6 +662,8 @@ function getContentType(filePath: string): string {
     html: "text/html; charset=utf-8",
     css: "text/css; charset=utf-8",
     xml: "application/xml",
+    gz: "application/gzip",
+    tgz: "application/gzip",
   };
 
   return contentTypes[ext ?? ""] ?? "text/plain; charset=utf-8";
